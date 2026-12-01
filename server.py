@@ -1,5 +1,13 @@
 # -*- coding: utf-8 -*-
-"""계약서 RAG 리포트 UI. 127.0.0.1만 연다. 원본은 AES 암호화 DB 저장."""
+"""(계)약한청년들 웹 서버 (FastAPI, 127.0.0.1:8091).
+
+화면(로그인·메인·관리자)과 API를 제공한다.
+- 인증: 회원가입·로그인 (JWT httpOnly 쿠키)
+- 분석: 파일 업로드 → 텍스트 추출 → 조항별 판정(rag.pipeline.run) → 결과 저장
+- 상담: 분석 리포트를 바탕으로 EXAONE이 답변
+- 관리자: 사용자·파일 관리, 법령 개정 확인(lawwatch)
+업로드 원본은 AES로 암호화해 DB에 저장하고, 보관 기한(기본 24시간)이 지나면 지운다.
+"""
 from __future__ import annotations
 
 import json
@@ -80,6 +88,7 @@ _PUBLIC = {
 
 @app.middleware("http")
 async def disable_cache(request, call_next):
+    """모든 응답에 캐시 금지 헤더를 붙인다(분석 결과가 브라우저 캐시에 남지 않게)."""
     response = await call_next(request)
     response.headers.update(NO_CACHE)
     return response
@@ -90,6 +99,7 @@ if STATIC.exists():
 
 
 class AnalyzeIn(BaseModel):
+    """/api/analyze 요청: text=계약서 텍스트, no_llm=검색만 할지, domain=LAB·LEASE·LOAN, file_id=업로드 파일 번호."""
     text: str
     no_llm: bool = False
     domain: str | None = None
@@ -97,30 +107,36 @@ class AnalyzeIn(BaseModel):
 
 
 class DomainIn(BaseModel):
+    """/api/domain 요청: 계약서 텍스트."""
     text: str
 
 
 class SignupIn(BaseModel):
+    """회원가입 요청: 아이디, 비밀번호, 생년월일."""
     login_id: str
     password: str
     birth_date: str
 
 
 class LoginIn(BaseModel):
+    """로그인 요청: 아이디, 비밀번호."""
     login_id: str
     password: str
 
 
 class ChatIn(BaseModel):
+    """AI 상담 요청: 어떤 분석 기록(review_id)에 대한 질문인지와 질문 내용."""
     review_id: int
     message: str
 
 
 class ModelIn(BaseModel):
+    """관리자 모델 설정 요청 (지금은 exaone만 허용)."""
     analyze_model: str
 
 
 def _ensure_corpus() -> None:
+    """법령 자료(corpus)가 비어 있으면 법령 원문에서 다시 만든다. 서버 시작 때 한 번 호출."""
     records, _skipped = load_corpus()
     if records:
         return
@@ -130,6 +146,7 @@ def _ensure_corpus() -> None:
 
 
 def _ttl_loop() -> None:
+    """1분마다 보관 기한이 지난 업로드 원본을 지운다(백그라운드 스레드)."""
     while True:
         try:
             purge_expired_files()
@@ -139,6 +156,7 @@ def _ttl_loop() -> None:
 
 
 def _lawwatch_loop() -> None:
+    """24시간마다 법령 개정 여부를 확인한다. 온라인 확인이 실패하면 저장된 자료로 확인하고, 시행일이 된 기준 카드 변경을 적용한다."""
     import time
 
     from rag.lawwatch.apply import activate_scheduled
@@ -161,6 +179,7 @@ def _lawwatch_loop() -> None:
 
 @app.on_event("startup")
 def startup() -> None:
+    """서버 시작: DB 준비, 만료 파일 정리, 법령 자료 확인, 백그라운드 작업(원본 자동 삭제·법령 확인) 시작."""
     init_db()
     purge_expired_files()
     _ensure_corpus()
@@ -186,21 +205,28 @@ def startup() -> None:
 
 @app.get("/")
 def index():
+    """메인 화면 (static/index.html)."""
     return FileResponse(STATIC / "index.html", headers=NO_CACHE)
 
 
 @app.get("/login")
 def login_page():
+    """로그인 화면 (static/login.html)."""
     return FileResponse(STATIC / "login.html", headers=NO_CACHE)
 
 
 @app.get("/admin")
 def admin_page():
+    """관리자 화면 (static/admin.html)."""
     return FileResponse(STATIC / "admin.html", headers=NO_CACHE)
 
 
 @app.get("/api/health")
 def health():
+    """상태 점검: 법령 자료 개수, 임베딩 모델 상태, 판정 모델 서버 응답 여부.
+
+    키 이름 ax·port(8082)는 A.X를 쓰던 때 이름이 남은 것이다. 실제 판정 모델은 EXAONE(8083).
+    """
     records, skipped = load_corpus()
     embed_ok = False
     embed_error = None
@@ -228,6 +254,7 @@ def health():
 
 @app.post("/api/auth/signup")
 def signup(body: SignupIn, response: Response, request: Request):
+    """회원가입. 같은 IP에서 너무 자주 가입하면 막는다(429)."""
     ip = (request.client.host if request.client else "") or "unknown"
     lim = check_signup_ip(ip)
     if lim:
@@ -243,6 +270,7 @@ def signup(body: SignupIn, response: Response, request: Request):
 
 @app.post("/api/auth/login")
 def login(body: LoginIn, response: Response):
+    """아이디·비밀번호를 확인하고 로그인 쿠키(JWT, httpOnly)를 심는다."""
     user = verify_user(body.login_id, body.password)
     if not user:
         return JSONResponse({"error": "아이디 또는 비밀번호가 올바르지 않아요."}, status_code=401)
@@ -253,12 +281,14 @@ def login(body: LoginIn, response: Response):
 
 @app.post("/api/auth/logout")
 def logout(response: Response):
+    """로그인 쿠키를 지운다."""
     clear_session_cookie(response)
     return {"ok": True}
 
 
 @app.get("/api/auth/me")
 def me(request: Request):
+    """지금 로그인한 사용자 정보. 로그인 안 했으면 user=None."""
     user = current_user(request)
     if not user:
         return {"user": None}
@@ -267,17 +297,20 @@ def me(request: Request):
 
 @app.post("/api/auth/password-help")
 def password_help():
+    """비밀번호 찾기: '관리자에게 문의하세요' 안내만 돌려준다."""
     return {"message": "관리자에게 문의하세요"}
 
 
 @app.get("/api/reviews")
 def reviews_list(request: Request):
+    """내 분석 기록 목록."""
     user = require_user(request)
     return {"reviews": list_reviews(user["id"])}
 
 
 @app.get("/api/reviews/{review_id}")
 def reviews_get(review_id: int, request: Request):
+    """분석 기록 하나: 리포트, 상담 내역, 원본 삭제 여부, 남은 보관 시간. 본인 기록만 볼 수 있다."""
     user = require_user(request)
     row = get_review(review_id)
     if not row:
@@ -316,6 +349,7 @@ def reviews_get(review_id: int, request: Request):
 
 @app.post("/api/chat")
 def chat_api(body: ChatIn, request: Request):
+    """AI 상담. 질문의 개인정보를 가린 뒤, 해당 분석 리포트를 바탕으로 EXAONE이 답하고 질문·답을 저장한다."""
     user = require_user(request)
     row = get_review(body.review_id)
     if not row:
@@ -331,12 +365,14 @@ def chat_api(body: ChatIn, request: Request):
 
 @app.get("/api/admin/users")
 def admin_users(request: Request):
+    """관리자: 사용자 목록."""
     require_admin(request)
     return {"users": list_users()}
 
 
 @app.get("/api/admin/users/{user_id}/files")
 def admin_user_files(user_id: int, request: Request):
+    """관리자: 한 사용자의 업로드 파일 목록 (파일명·상태만, 계약서 내용은 보여 주지 않음)."""
     require_admin(request)
     # 관리자는 파일명·상태만 (내용 없음)
     files = list_files_for_user(user_id)
@@ -359,6 +395,7 @@ def admin_user_files(user_id: int, request: Request):
 
 @app.post("/api/admin/files/{file_id}/delete")
 def admin_delete_file(file_id: int, request: Request):
+    """관리자: 업로드 원본을 바로 삭제한다."""
     require_admin(request)
     ok = purge_file_blob(file_id, deleted_by="admin")
     if not ok:
@@ -368,6 +405,7 @@ def admin_delete_file(file_id: int, request: Request):
 
 @app.get("/api/admin/lawwatch")
 def admin_lawwatch_status(request: Request):
+    """관리자 법령 탭: 추적 중인 법령, 마지막 확인 결과, 기준 카드 버전과 변경 제안 목록."""
     require_admin(request)
     from pathlib import Path
 
@@ -451,6 +489,7 @@ def admin_lawwatch_status(request: Request):
 
 @app.post("/api/admin/lawwatch/check")
 def admin_lawwatch_check(request: Request):
+    """관리자 '지금 확인' 버튼: 법령 개정 여부를 바로 확인한다."""
     require_admin(request)
     from rag.lawwatch.check import check_all
 
@@ -462,6 +501,7 @@ def admin_lawwatch_check(request: Request):
 
 
 class LawWatchFileIn(BaseModel):
+    """관리자 법령 탭 요청: 변경 제안 파일, 사유, 카드 번호, 적용 규칙."""
     file: str | None = None
     reason: str | None = None
     card_id: str | None = None
@@ -471,6 +511,7 @@ class LawWatchFileIn(BaseModel):
 
 @app.post("/api/admin/lawwatch/set_apply_rule")
 def admin_lawwatch_set_apply_rule(body: LawWatchFileIn, request: Request):
+    """관리자: 기준 카드 변경 제안의 적용 규칙(언제부터 적용할지)을 정한다."""
     require_admin(request)
     from pathlib import Path
 
@@ -494,6 +535,7 @@ def admin_lawwatch_set_apply_rule(body: LawWatchFileIn, request: Request):
 
 @app.post("/api/admin/lawwatch/approve")
 def admin_lawwatch_approve(body: LawWatchFileIn, request: Request):
+    """관리자: 기준 카드 변경 제안을 승인해 카드에 반영한다."""
     require_admin(request)
     from pathlib import Path
 
@@ -518,6 +560,7 @@ def admin_lawwatch_approve(body: LawWatchFileIn, request: Request):
 
 @app.post("/api/admin/lawwatch/reject")
 def admin_lawwatch_reject(body: LawWatchFileIn, request: Request):
+    """관리자: 기준 카드 변경 제안을 거절한다."""
     require_admin(request)
     from pathlib import Path
 
@@ -533,6 +576,7 @@ def admin_lawwatch_reject(body: LawWatchFileIn, request: Request):
 
 @app.post("/api/admin/lawwatch/revert")
 def admin_lawwatch_revert(body: LawWatchFileIn, request: Request):
+    """관리자: 마지막으로 적용한 기준 카드 변경을 되돌린다."""
     require_admin(request)
     from rag.lawwatch.apply import revert_last
 
@@ -542,6 +586,7 @@ def admin_lawwatch_revert(body: LawWatchFileIn, request: Request):
 
 @app.post("/api/settings/model")
 def set_model(body: ModelIn, request: Request):
+    """관리자: 판정 모델 설정. 지금은 EXAONE만 허용."""
     require_admin(request)
     m = (body.analyze_model or "").strip().lower()
     if m != "exaone":
@@ -554,6 +599,7 @@ def set_model(body: ModelIn, request: Request):
 
 @app.get("/api/samples")
 def samples(request: Request):
+    """샘플 계약서 목록 (samples/*.txt 중 있는 파일만). 공개 저장소에는 samples가 없어 빈 목록이다."""
     require_user(request)
     titles = {
         "alba_cafe": "카페 알바 계약서",
@@ -570,6 +616,7 @@ def samples(request: Request):
 
 @app.get("/api/samples/{name}")
 def sample_text(name: str, request: Request):
+    """샘플 계약서 본문. samples 폴더 밖 경로는 막는다."""
     require_user(request)
     path = (SAMPLES / f"{name}.txt").resolve()
     if path.parent != SAMPLES.resolve() or not path.exists():
@@ -579,6 +626,11 @@ def sample_text(name: str, request: Request):
 
 @app.post("/api/extract")
 async def extract_api(request: Request, file: UploadFile = File(...)):
+    """파일 업로드 → 텍스트 추출(PDF·HWP·HWPX·TXT).
+
+    원본은 AES로 암호화해 DB에 저장하고(file_id 발급), 화면에는 개인정보를 가린 텍스트와
+    계약서 종류 추정 결과를 돌려준다.
+    """
     user = require_user(request)
     data = await file.read()
     try:
@@ -612,12 +664,14 @@ async def extract_api(request: Request, file: UploadFile = File(...)):
 
 @app.post("/api/domain")
 def domain_api(body: DomainIn, request: Request):
+    """텍스트로 계약서 종류(근로·임대차·차용)를 추정한다."""
     require_user(request)
     return score_domain(body.text or "")
 
 
 @app.post("/api/locate")
 async def locate_api(request: Request, file: UploadFile = File(...), quotes: str = Form("[]")):
+    """PDF 안에서 인용 문장의 위치를 찾는다(결과 화면 형광펜용). 파일은 디스크에 저장하지 않는다."""
     require_user(request)
     data = await file.read()
     try:
@@ -635,6 +689,7 @@ async def locate_api(request: Request, file: UploadFile = File(...), quotes: str
 
 @app.post("/api/pdf_pages")
 async def pdf_pages_api(request: Request, file: UploadFile = File(...), max_pages: int = Form(8)):
+    """PDF 앞쪽 페이지(최대 12쪽)를 JPEG 이미지로 바꿔 돌려준다(결과 화면 미리보기용)."""
     require_user(request)
     import base64
     import fitz
@@ -667,6 +722,7 @@ async def pdf_pages_api(request: Request, file: UploadFile = File(...), max_page
 
 @app.get("/api/files/{file_id}/status")
 def file_status(file_id: int, request: Request):
+    """업로드 원본의 삭제 여부와 남은 보관 시간."""
     user = require_user(request)
     f = get_file(file_id)
     if not f:
@@ -692,6 +748,7 @@ def file_status(file_id: int, request: Request):
 
 @app.post("/api/split")
 def split_api(body: AnalyzeIn, request: Request):
+    """계약서 텍스트를 조항 단위로 나눈 결과(확인용)."""
     require_user(request)
     segs = split_contract(body.text or "")
     return {"n": len(segs), "segments": segs}
@@ -699,6 +756,11 @@ def split_api(body: AnalyzeIn, request: Request):
 
 @app.post("/api/analyze")
 def analyze(body: AnalyzeIn, request: Request):
+    """계약서 분석.
+
+    rag.pipeline.run을 별도 스레드에서 돌리고, 진행 상황(조항 분리 → 조항별 판정 → 완료)을
+    SSE로 화면에 실시간 전송한다. 끝나면 가린 텍스트와 리포트를 분석 기록으로 저장한다.
+    """
     user = require_user(request)
     lim = check_analyze_user(user["id"])
     if lim:
@@ -764,6 +826,7 @@ def analyze(body: AnalyzeIn, request: Request):
 
 
 def _sse(event: str, data: dict) -> str:
+    """SSE(서버 → 브라우저 실시간 전송) 메시지 한 건을 만든다."""
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 

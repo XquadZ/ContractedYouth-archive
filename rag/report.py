@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""리포트 조립. 확률·점수는 넣지 않는다."""
+"""리포트 조립. 조항별 판정을 모아 카드, 개수, 핵심 위험, 누락 항목, 안전 점수·등급을 만든다.
+
+점수·등급은 rag/score.py의 공식(compute_score)으로 계산한다. 모델이 낸 확률 같은 값은 넣지 않는다.
+"""
 from __future__ import annotations
 
 import re
@@ -15,6 +18,7 @@ HELPLINE = "고용노동부 1350, 대한법률구조공단 132"
 
 
 def build_report(payload: dict) -> dict:
+    """조항별 판정 → 리포트: 판정 개수, 핵심 위험, 카드, 누락 항목, 불일치, 안전 점수·등급(score.compute_score)."""
     findings = payload.get("findings") or []
     domain = payload.get("domain") or "LAB"
     facts = payload.get("facts") or {}
@@ -381,6 +385,7 @@ def _load_required() -> dict:
 
 
 def missing_items(findings: list[dict], domain: str) -> list[dict]:
+    """계약서에 꼭 있어야 할 항목(criteria 필수 목록) 중 빠진 것."""
     spec = _load_required()
     required = spec.get(domain) or []
     present = set()
@@ -479,6 +484,7 @@ def _hangul_to_int(s: str) -> int:
 
 
 def to_markdown(report: dict) -> str:
+    """리포트를 마크다운 글로 바꾼다(run_report.py·파일 저장용)."""
     s = report["summary"]
     law_as_of = report.get("법령_기준일") or report.get("law_as_of")
     lines = [

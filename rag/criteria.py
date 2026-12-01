@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""도메인별 기준 카드 로드·매칭. A.X/검색 설정과 무관."""
+"""계약서 종류별 기준 카드(criteria/*.yaml)를 읽고, 조항에 맞는 카드를 고른다. 판정 모델·검색 설정과 무관."""
 from __future__ import annotations
 
 import re

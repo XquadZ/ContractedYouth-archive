@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""계약서 → 항 분할 → 사실표 → BM25+bge RRF → A.X → 검증 → 리포트."""
+"""계약서 분석 파이프라인. server.py의 /api/analyze가 run()을 호출한다.
+
+흐름: 개인정보 가리기 → 조항 나누기·사실표 → 법령 검색(BM25 + bge-m3, RRF로 합침)
+→ 기준 카드 선택 → EXAONE 4.0 32B 판정 → 코드로 검증 → 리포트(안전 점수·등급 포함).
+"""
 from __future__ import annotations
 
 import json
@@ -14,6 +18,7 @@ from rag.criteria import select_cards  # domain-aware
 
 
 def _select_cards_dated(clause: str, facts: dict, *, domain: str, limit: int = 2) -> tuple[list[dict], list[str]]:
+    """계약 날짜에 맞는 기준 카드 버전을 고른다. 버전 파일이 없으면 기본 카드(select_cards)."""
     try:
         from rag.lawwatch.select import select_cards_for_clause
 
@@ -66,6 +71,7 @@ def _clause_interest_overlay(facts: dict, clause: str) -> dict:
 
 
 def _log(row: dict) -> None:
+    """조항별 처리 기록(시간·판정·근거 ID)을 로그 파일에 한 줄 추가한다. 계약서 문장은 남기지 않는다."""
     ANALYZE_LOG.parent.mkdir(parents=True, exist_ok=True)
     safe = {
         "n_clauses": row.get("n_clauses"),
@@ -84,6 +90,7 @@ def _log(row: dict) -> None:
 
 
 def get_index() -> tuple[HybridIndex, list[dict]]:
+    """법령 검색 인덱스(BM25 + 임베딩)를 한 번 만들어 재사용한다. 법령 자료 개수가 바뀌면 다시 만든다."""
     global _INDEX, _INDEX_N, _SKIPPED
     records, skipped = load_corpus()
     _SKIPPED = skipped
@@ -102,14 +109,29 @@ def run(
     use_criteria: bool | None = None,
     needs_fact_mode: str | None = None,
 ) -> dict:
+    """계약서 텍스트 한 건을 분석해 리포트를 돌려준다.
+
+    단계: 1) 개인정보 가리기  2) 조항 나누기·사실표  3) 검색 준비·모델 서버 확인
+          4) 조항마다 검색 → 카드 → 판정 → 검증  5) 통계  6) 리포트 조립
+
+    Args:
+        text: 계약서 원문 텍스트
+        no_llm: True면 모델 없이 검색까지만 (모든 조항 '확인 필요')
+        domain: LAB·LEASE·LOAN. 없으면 사실표에서 추정
+        on_event: 진행 상황 콜백(kind, data). server.py가 SSE로 보낸다
+        use_criteria: 기준 카드 사용 여부 (기본 사용)
+        needs_fact_mode: 외부 사실 확인 방식 (cards | legacy)
+    """
     def emit(kind: str, data: dict) -> None:
         if on_event:
             on_event(kind, data)
 
     t_all = time.perf_counter()
     mode = get_analyze_model()
+    # 1) 개인정보 가리기
     # 저장·로그에는 마스킹 텍스트만
     text_masked, _ = mask_pii(text or "")
+    # 2) 조항 나누기 + 사실표(금액·날짜·시급 등) 뽑기
     segments = split_contract(text_masked)
     facts = extract_facts(text_masked)
     if domain in ("LAB", "LEASE", "LOAN"):
@@ -120,6 +142,7 @@ def run(
     emit("facts", {"facts": facts, "domain": domain, "analyze_model": mode})
     if is_switching():
         emit("progress", {"phase": "model_switch", "message": "모델 전환 중"})
+    # 3) 검색 인덱스 준비, 판정 모델(EXAONE) 서버 확인
     index, skipped = get_index()
     llm_ok = False
     llm_error = None
@@ -139,6 +162,7 @@ def run(
             if not llm_ok and not llm_error:
                 llm_error = f"{mode} 서버가 응답하지 않는다."
 
+    # 4) 조항마다: 법령 검색 → 기준 카드 → 모델 판정 → 코드 검증
     judge_rows = judge_segments(segments)
     emit("progress", {"phase": "judge", "n_clauses": len(judge_rows), "done": 0})
     findings = []
@@ -148,6 +172,7 @@ def run(
     dropped_n = 0
     for i, row in enumerate(judge_rows):
         t0 = time.perf_counter()
+        # 4-1) 관련 법 조문 검색 (BM25 + bge-m3, RRF)
         retrieved = index.search(
             strip_placeholders(row["text"]),
             domain=domain,
@@ -172,6 +197,7 @@ def run(
         cards = []
         if use_c:
             cards, version_notices = _select_cards_dated(row["text"], facts, domain=domain, limit=2)
+        # 4-2) 모델 판정 (EXAONE)
         if not no_llm and llm_ok:
             facts_for_llm = _clause_interest_overlay(facts, row["text"])
             finding = generate_finding_routed(row["text"], facts_for_llm, hits, use_criteria=use_c)
@@ -198,6 +224,7 @@ def run(
                 "why": "확인 필요(분석 실패)",
                 "suggestion": "확인 필요(분석 실패)",
             }
+        # 4-3) 코드 검증: 인용 확인, 숫자 규칙(최저임금·이자 20% 등), 근거 정리
         verified = verify_finding(
             row["text"],
             hits,
@@ -257,6 +284,7 @@ def run(
         emit("clause", {"finding": _public_finding(item), "done": i + 1, "n_clauses": len(judge_rows)})
         emit("progress", {"phase": "judge", "n_clauses": len(judge_rows), "done": i + 1})
 
+    # 5) 처리 통계
     stats = {
         "n_records": len(index.records),
         "skipped_records": skipped,
@@ -277,6 +305,7 @@ def run(
     demo_notice = None
     if mode == "gpt":
         demo_notice = "시연 모드: 개인정보를 가린 뒤 외부 AI(OpenAI)로 분석해요"
+    # 6) 리포트 조립 (카드·안전 점수·등급)
     report = build_report(
         {
             "domain": domain,
@@ -302,6 +331,7 @@ def run(
 
 
 def _public_segments(segments: list[dict]) -> list[dict]:
+    """화면으로 보낼 조항 필드만 남긴다."""
     return [
         {
             "segment_id": s["segment_id"],
@@ -315,6 +345,7 @@ def _public_segments(segments: list[dict]) -> list[dict]:
 
 
 def _public_finding(row: dict) -> dict:
+    """화면으로 보낼 판정 필드만 남긴다(내부 디버그 값 제외)."""
     keep = (
         "segment_id",
         "order",
@@ -347,6 +378,7 @@ def _public_finding(row: dict) -> dict:
 
 
 def write_outputs(report: dict, dest=None) -> tuple:
+    """리포트를 out/report.json·.md로 저장한다(명령줄 실행용). 계약서 원문 전체는 빼고 저장한다."""
     path = dest or (OUT / "report.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     slim = dict(report)

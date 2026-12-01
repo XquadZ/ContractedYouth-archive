@@ -15,10 +15,15 @@ SCAN_CHARS_PER_PAGE = 50
 
 
 class ExtractError(ValueError):
+    """추출 실패(빈 파일, 10MB 초과, 지원하지 않는 형식 등). 서버가 400으로 돌려준다."""
     pass
 
 
 def extract_bytes(data: bytes, filename: str) -> dict:
+    """업로드 파일 → 텍스트. 확장자·파일 머리로 형식을 보고 PDF·HWPX·HWP·TXT 추출기로 보낸다.
+
+    반환: {pages:[{page, text}], chars, kind, scanned}
+    """
     if not data:
         raise ExtractError("파일이 비어 있습니다.")
     if len(data) > MAX_BYTES:
@@ -151,6 +156,7 @@ def _search_needle(doc, needle: str, only_page: int | None = None) -> list[dict]
 
 
 def _pdf(data: bytes) -> dict:
+    """PDF 글자 추출(PyMuPDF). OCR은 하지 않는다. 쪽당 글자가 너무 적으면 scanned=True(스캔본 의심)."""
     import fitz
 
     doc = fitz.open(stream=data, filetype="pdf")
@@ -168,6 +174,7 @@ def _pdf(data: bytes) -> dict:
 
 
 def _txt(data: bytes) -> dict:
+    """TXT를 utf-8 → cp949 → euc-kr 순으로 읽는다."""
     for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
         try:
             text = data.decode(enc)
@@ -180,6 +187,7 @@ def _txt(data: bytes) -> dict:
 
 
 def _looks_text(data: bytes) -> bool:
+    """확장자가 없을 때 텍스트 파일인지 추정한다."""
     sample = data[:2000]
     if b"\x00" in sample:
         return False
@@ -195,6 +203,7 @@ def _looks_text(data: bytes) -> bool:
 
 
 def _hwpx(data: bytes) -> dict:
+    """HWPX(zip 안의 XML)에서 Contents/section*.xml 본문 글자를 모은다."""
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as exc:
@@ -213,6 +222,7 @@ def _hwpx(data: bytes) -> dict:
 
 
 def _xml_text(raw: bytes) -> str:
+    """XML 태그를 빼고 글자만 이어 붙인다."""
     try:
         root = ET.fromstring(raw)
     except ET.ParseError:

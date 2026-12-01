@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ANALYZE_MODEL에 따라 로컬(A.X/EXAONE) 또는 OpenAI로 판정."""
+"""판정·상담 모델 호출. 서비스는 EXAONE 4.0 32B(로컬 llama-server, 포트 8083) 고정. A.X·OpenAI 경로는 비교 실험 때 쓰던 것."""
 from __future__ import annotations
 
 import json

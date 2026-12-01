@@ -48,6 +48,7 @@ NOTE_KEEP_SPECIAL = re.compile(r"^※\s*(기타|특약)")
 
 
 def strip_placeholders(text: str) -> str:
+    """{{이름}} 같은 자리표시를 지운다(검색어용)."""
     return PLACEHOLDER.sub("", text or "")
 
 
@@ -395,6 +396,12 @@ def _apply_form_and_tail_meta(pieces: list[dict]) -> list[dict]:
 
 
 def split_contract(text: str) -> list[dict]:
+    """계약서 텍스트를 조항 조각으로 나눈다.
+
+    제N조 → ①②(항) → 1. 2.(번호) 경계 순으로 자르고, 특약사항은 special,
+    머리말·날짜·서명 줄은 meta로 표시한다. 너무 짧은 조각은 앞뒤와 합친다.
+    반환: [{segment_id, order, segment_type(clause|special|meta), article_title, text}, ...]
+    """
     raw = _clean(text)
     if not raw:
         return []
@@ -488,8 +495,10 @@ def split_contract(text: str) -> list[dict]:
 
 
 def judge_segments(segments: list[dict]) -> list[dict]:
+    """판정할 조각만 (clause·special). meta는 판정하지 않는다."""
     return [s for s in segments if s["segment_type"] in ("clause", "special")]
 
 
 def meta_segments(segments: list[dict]) -> list[dict]:
+    """meta 조각만 (당사자·날짜·서명 등, 불일치 검사용)."""
     return [s for s in segments if s["segment_type"] == "meta"]

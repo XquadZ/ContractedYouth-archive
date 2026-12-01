@@ -1,5 +1,12 @@
 # -*- coding: utf-8 -*-
-"""A.X 4.0 Light (llama-server 8082). temperature/max_tokens/ctx는 기존 값 유지."""
+"""판정 프롬프트 만들기, 모델 서버 확인, 모델 답(JSON) 해석.
+
+처음 A.X 4.0 Light(포트 8082)로 만들어서 함수·변수 이름에 ax가 남아 있다.
+서비스에서는 llm_router가 set_llm_endpoint로 주소를 EXAONE 4.0 32B(포트 8083)로 바꾼 뒤
+build_judge_prompt·parse_json_output·ax_up을 그대로 쓴다.
+chat_ax·generate_finding은 eval/ 의 모델 비교 실험에서만 쓴다.
+temperature/max_tokens/ctx는 실험 때 값 그대로 둔다.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -45,6 +52,7 @@ def set_llm_endpoint(url: str | None = None, health: str | None = None) -> None:
 
 
 def ax_up() -> bool:
+    """판정 모델 서버가 응답하는지 확인한다. 서비스에서는 주소가 EXAONE(8083)으로 바뀌어 있다."""
     health = _LLM_HEALTH_OVERRIDE or AX_HEALTH
     try:
         with urllib.request.urlopen(health, timeout=2) as response:
@@ -54,6 +62,7 @@ def ax_up() -> bool:
 
 
 def parse_json_output(text: str):
+    """모델 답에서 <think>·코드블록 표시를 지우고 JSON을 읽는다. 반환: (dict 또는 None, 성공 여부)"""
     if not text:
         return None, False
     cleaned = re.sub(r"<think>[\s\S]*?</think>", "", text).strip()
@@ -75,6 +84,7 @@ def parse_json_output(text: str):
 
 
 def chat_ax(messages: list[dict], max_tokens: int = AX_MAX_TOKENS) -> dict:
+    """A.X 서버에 한 번 요청한다(eval/ 비교 실험용)."""
     body = {"messages": messages, "temperature": AX_TEMPERATURE, "max_tokens": max_tokens}
     data = json.dumps(body).encode("utf-8")
     url = _LLM_URL_OVERRIDE or AX_URL
@@ -98,6 +108,7 @@ def chat_ax(messages: list[dict], max_tokens: int = AX_MAX_TOKENS) -> dict:
 
 
 def _blank_finding() -> dict:
+    """빈 판정 틀(기본값 '확인 필요')."""
     return {
         "verdict": "확인 필요",
         "contract_quote": "",
@@ -142,6 +153,7 @@ def _judge_tmpl_and_extra() -> tuple[str, str]:
 
 
 def build_judge_prompt(clause: str, facts: dict, hits: list[dict], *, use_criteria: bool = False) -> tuple[str, list[dict], list[dict]]:
+    """판정 프롬프트를 만든다: 조항 + 사실표 + 검색된 법 조문 + 기준 카드. 반환: (프롬프트, 카드, 근거 후보)"""
     cards: list[dict] = []
     domain = facts.get("domain") or "LAB"
     version_notices: list[str] = []
@@ -175,6 +187,7 @@ def build_judge_prompt(clause: str, facts: dict, hits: list[dict], *, use_criter
 
 
 def generate_finding(clause: str, facts: dict, hits: list[dict], *, use_criteria: bool = False) -> dict:
+    """A.X로 조항 하나를 판정한다(eval/ 비교 실험용, 실패 시 한 번 재시도). 서비스는 llm_router.generate_finding_routed를 쓴다."""
     user, cards, hits = build_judge_prompt(clause, facts, hits, use_criteria=use_criteria)
     last_error = None
     last_raw = ""

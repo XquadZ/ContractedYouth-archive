@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""계약서 종류 키워드 점수. A.X/검색 설정과 무관."""
+"""계약서 종류(근로 LAB / 임대차 LEASE / 차용 LOAN)를 키워드 개수로 추정한다. 판정 모델·검색 설정과 무관."""
 from __future__ import annotations
 
 import re
@@ -16,6 +16,7 @@ OUT_OF_SCOPE = ["매매계약", "부동산 매매", "매도인", "매수인", "�
 
 
 def score_domain(text: str) -> dict:
+    """종류별 키워드 개수를 세어 가장 많은 종류를 고른다. 매매·분양 계약서는 범위 밖으로 표시한다."""
     t = text or ""
     scores = {k: 0 for k in KEYWORDS}
     hits = {k: [] for k in KEYWORDS}

@@ -21,11 +21,13 @@ os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 
 def _bigrams(text: str) -> list[str]:
+    """공백을 없앤 뒤 두 글자씩 자른다(한국어 BM25용 토큰)."""
     compact = re.sub(r"\s+", "", text)
     return [compact[i : i + 2] for i in range(max(0, len(compact) - 1))]
 
 
 class Bm25Index:
+    """글자 두 개(bigram) 단위 BM25 검색. 단어 그대로 겹치는 법 조문을 잘 찾는다(k1=1.5, b=0.75)."""
     def __init__(self, records: list[dict]) -> None:
         self.records = records
         self.tfs: list[Counter] = []
@@ -43,6 +45,7 @@ class Bm25Index:
         self.avg = (sum(self.lens) / self.n) if self.n else 0.0
 
     def scores(self, query: str) -> list[float]:
+        """질문과 모든 법령 레코드의 BM25 점수 목록."""
         if not self.records or not (query or "").strip():
             return [0.0] * len(self.records)
         qtf = Counter(_bigrams(query))
@@ -62,6 +65,7 @@ class Bm25Index:
         return out
 
     def search(self, query: str, k: int = 3) -> list[dict]:
+        """BM25 점수 상위 k개 (점수 0 이하는 버림)."""
         scores = self.scores(query)
         order = sorted(range(len(scores)), key=lambda i: (-scores[i], i))
         hits = []
@@ -163,6 +167,7 @@ def corpus_sha1(path: Path | None = None) -> str:
 
 
 class EmbedIndex:
+    """bge-m3 임베딩 검색. 뜻이 비슷한 법 조문을 찾는다. 벡터는 처음 실행 때 만들어 corpus/emb_bge_m3.npy에 저장하고 재사용한다(저장소에는 없음)."""
     def __init__(self, records: list[dict]) -> None:
         self.records = records
         self.ok = False
@@ -234,6 +239,7 @@ class EmbedIndex:
         return self._model
 
     def scores(self, query: str) -> list[float]:
+        """질문과 모든 법령 레코드의 코사인 유사도 목록. 모델을 못 쓰면 모두 0."""
         if not self.ok or self.vectors is None:
             return [0.0] * len(self.records)
         q = self._get_model().encode([query], normalize_embeddings=True, show_progress_bar=False)
@@ -243,6 +249,10 @@ class EmbedIndex:
 
 
 def rrf_combine(bm25: list[float], dense: list[float], k: int = RRF_K) -> list[float]:
+    """BM25 순위와 임베딩 순위를 RRF로 합친다: 점수 = 1/(k+BM25 순위) + 1/(k+임베딩 순위).
+
+    점수 크기가 다른 두 검색을 순위로만 합쳐서 한쪽에 치우치지 않게 한다.
+    """
     n = len(bm25)
     bm_rank = _ranks(bm25)
     de_rank = _ranks(dense) if any(dense) else None
@@ -256,6 +266,7 @@ def rrf_combine(bm25: list[float], dense: list[float], k: int = RRF_K) -> list[f
 
 
 def _ranks(scores: list[float]) -> list[int]:
+    """점수 목록 → 순위 목록 (1위부터, 동점은 앞 번호 우선)."""
     order = sorted(range(len(scores)), key=lambda i: (-scores[i], i))
     rank = [0] * len(scores)
     for r, i in enumerate(order, start=1):
@@ -264,6 +275,7 @@ def _ranks(scores: list[float]) -> list[int]:
 
 
 class HybridIndex:
+    """BM25 + bge-m3를 RRF로 합친 하이브리드 법령 검색. 파이프라인이 쓰는 검색기."""
     def __init__(self, records: list[dict]) -> None:
         self.records = records
         self.bm25 = Bm25Index(records)
@@ -280,6 +292,13 @@ class HybridIndex:
         floor: float = RETRIEVE_FLOOR,
         unique_article: bool = True,
     ) -> dict:
+        """조항 하나에 맞는 법 조문을 찾는다.
+
+        1) 계약서 종류·조항 제목으로 볼 법령 범위를 좁힘(std_item 규칙)
+        2) BM25·임베딩 점수 → RRF로 합침
+        3) 하한(floor) 미만 버리고, 같은 조문은 하나만 남겨 상위 k개
+        반환: hits(근거 후보), std_items, filter_mode, candidates(상위 8개 점수, 확인용)
+        """
         std_items = assign_std_items(title, query, domain, self.rules)
         subset, filter_mode = filter_records(self.records, domain, std_items)
         if not subset:
@@ -337,6 +356,7 @@ def article_stem(cid: str) -> str:
 
 
 def _keep_unique_articles(scored: list[dict], k: int, floor: float) -> list[dict]:
+    """같은 법 같은 조는 하나만 남기고 상위 k개. 하한 미만은 버린다."""
     kept = []
     seen = set()
     for hit in scored:
@@ -353,6 +373,7 @@ def _keep_unique_articles(scored: list[dict], k: int, floor: float) -> list[dict
 
 
 def render_hits(hits: list[dict], max_chars: int = 1200) -> str:
+    """검색 결과를 프롬프트에 넣을 글 형태로 만든다."""
     blocks = []
     for hit in hits:
         body = hit["text"]

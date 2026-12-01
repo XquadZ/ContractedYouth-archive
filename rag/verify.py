@@ -313,6 +313,14 @@ def _clause_local_interest_values(clause: str) -> list[tuple[str, float]]:
 
 
 def numeric_rules(clause: str, facts: dict) -> dict:
+    """모델과 별개로 코드가 숫자 기준을 직접 검사한다.
+
+    - 최저임금: 조항에 시급·월급 금액이 있을 때 연도별 최저임금과 비교
+    - 휴게시간: 4시간 이상 30분, 8시간 이상 60분
+    - 임대료 증액 상한
+    - 이자: 조항에 적힌 이율이 연 20%(이자제한법) 초과
+    반환: fired(걸린 규칙), verdict(위반·확인 필요·None), why(이유)
+    """
     fired = []
     verdict = None
     why = ""
@@ -423,6 +431,7 @@ def _rule_law_evidence(rule: dict) -> list[dict]:
 
 
 def is_critical(verdict: str, clause: str, facts: dict, rule: dict) -> list[str]:
+    """위반·위험 판정 중 꼭 알려야 할 핵심 위험(최저임금 미달, 위약금 예정, 전입신고 금지, 갱신요구권 포기, 이자 20% 초과) 이름 목록."""
     if verdict not in ("위반", "위험"):
         return []
     labels = []

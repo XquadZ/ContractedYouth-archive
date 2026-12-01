@@ -220,7 +220,12 @@ def _looks_like_money_context(text: str, start: int, end: int) -> bool:
 
 
 def mask_pii(text: str) -> tuple[str, dict]:
-    """마스킹된 텍스트와 변경 카운트를 반환."""
+    """개인정보를 가린다. 추출 직후, 저장·모델 호출 전에 쓴다.
+
+    가리는 것: 주민등록번호, 전화번호, 계좌번호, 이메일, 주소, 사람 이름.
+    날짜·금액과 헷갈리는 숫자는 가리지 않도록 앞뒤 문맥을 본다.
+    반환: (가린 텍스트, 종류별 가린 개수)
+    """
     src = text or ""
     counts = {
         "rrn": 0,
